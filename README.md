@@ -96,9 +96,16 @@ Before running the `scripts/prep.py` script, ensure you have the following insta
 - Inventory the server - see scripts/fhir-inventory.py
 
 
-* get the counts of data loaded
+* get the counts of data loaded (exact: pages through every resource and counts unique ids)
 ```bash
-python scripts/fhir-inventory.py count-resources 
+python scripts/fhir-inventory.py count-resources
+# only some types, with the server's search estimate recorded alongside for comparison
+python scripts/fhir-inventory.py count-resources -r Patient -r Specimen --include-estimates
 ```
+
+Do not report `Bundle.total` as a count. The Google Cloud Healthcare API returns an
+estimate until the last page and ignores `_total=accurate`; on 2026-12-02 it
+under-reported Patient by 18-31% and changed between calls. The original
+implementation is kept as `count-resources-estimated` for provenance only.
  
 

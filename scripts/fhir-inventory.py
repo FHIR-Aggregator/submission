@@ -1,6 +1,8 @@
+import datetime
 import json
 import os
 import sys
+from urllib.parse import urlparse
 
 import click
 import requests
@@ -12,28 +14,78 @@ from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_excep
 
 FHIR_BASE = os.getenv("FHIR_BASE", "http://localhost:8080/fhir")
 
+# Bundle.total is NOT a count on every server. The Google Cloud Healthcare API
+# returns an estimate until the last page, ignores _total=accurate, and the value
+# changes from call to call (Patient: 157,017 / 164,752 / 172,975 on 2026-12-02,
+# against 212,420 actual). Only exhaustive pagination gives a count.
+ESTIMATE_WARNING = (
+    "WARNING: Bundle.total is a server-side search estimate, not a resource count. "
+    "Use `count-resources` (exhaustive pagination) for reportable numbers."
+)
+
 
 @click.group()
 def cli():
     pass
 
 
-def is_503_error(exception):
-    return (
-        isinstance(exception, requests.exceptions.RequestException)
-        and exception.response.status_code == 503
-    )
+def is_retryable(exception):
+    """Retry on connection errors, timeouts, 429 and 5xx; never on other 4xx."""
+    if not isinstance(exception, requests.exceptions.RequestException):
+        return False
+    response = getattr(exception, "response", None)
+    if response is None:
+        return True
+    return response.status_code == 429 or response.status_code >= 500
 
 
 @retry(
-    stop=stop_after_attempt(5),
-    wait=wait_exponential(multiplier=1, min=4, max=10),
-    retry=retry_if_exception(is_503_error),
+    stop=stop_after_attempt(8),
+    wait=wait_exponential(multiplier=1, min=4, max=120),
+    retry=retry_if_exception(is_retryable),
+    reraise=True,
 )
-def make_request(url):
-    response = requests.get(url)
+def make_request(url, headers=None):
+    response = requests.get(url, headers=headers, timeout=300)
     response.raise_for_status()
     return response
+
+
+def _same_host(url, fhir_url):
+    """Some proxies leak the backend host in Bundle.link[next]; keep paging on the proxy."""
+    p, base = urlparse(url), urlparse(fhir_url)
+    if p.netloc == base.netloc:
+        return url
+    resource_type = p.path.rstrip("/").split("/")[-1]
+    return f"{fhir_url}{resource_type}?{p.query}"
+
+
+def count_by_pagination(fhir_url, resource_type, page_size=1000, spinner=None):
+    """Exact count: follow every next link, count unique Resource.id values."""
+    ids = set()
+    pages = 0
+    url = f"{fhir_url}{resource_type}?_elements=id&_count={page_size}"
+    while url:
+        bundle = make_request(url, headers={"Accept": "application/fhir+json"}).json()
+        pages += 1
+        for entry in bundle.get("entry", []):
+            resource = entry.get("resource", {})
+            if resource.get("resourceType") == resource_type and resource.get("id"):
+                ids.add(resource["id"])
+        nxt = [l["url"] for l in bundle.get("link", []) if l.get("relation") == "next"]
+        url = _same_host(nxt[0], fhir_url) if nxt else None
+        if spinner is not None:
+            spinner.text = f"Counting {resource_type}: {len(ids):,} ({pages} pages)"
+    return len(ids), pages
+
+
+def search_total_estimate(fhir_url, resource_type):
+    """Bundle.total as the server reports it. An estimate on some servers - see ESTIMATE_WARNING."""
+    response = make_request(
+        f"{fhir_url}{resource_type}?_count=0&_total=accurate",
+        headers={"Accept": "application/fhir+json"},
+    )
+    return response.json().get("total")
 
 
 @cli.command()
@@ -73,10 +125,84 @@ def get_resource_counts(fhir_url):
     default=FHIR_BASE,
     help="Base URL of the FHIR service (e.g., 'https://fhir.example.com').",
 )
-def count_resources(fhir_url):
+@click.option(
+    "--resource-type",
+    "-r",
+    multiple=True,
+    help="Count only these resource types (repeatable). Default: every type in the CapabilityStatement.",
+)
+@click.option(
+    "--include-estimates",
+    is_flag=True,
+    default=False,
+    help="Also record the server's Bundle.total next to each count, labelled as an estimate.",
+)
+def count_resources(fhir_url, resource_type, include_estimates):
     """
-    Explicitly count every resource type.
+    Exact resource counts by exhaustive pagination (unique Resource.id per type).
+
+    Never reports Bundle.total as a count. With --include-estimates the server's
+    search total is recorded separately, under `estimated_total`, for comparison.
     """
+    if not fhir_url.endswith("/"):
+        fhir_url += "/"
+    started = datetime.datetime.now(datetime.timezone.utc)
+    output = {
+        "method": "exhaustive-pagination, unique Resource.id per type",
+        "fhir_url": fhir_url,
+        "started_at": started.isoformat(timespec="seconds"),
+        "resources": {},
+    }
+    if include_estimates:
+        output["estimated_total_note"] = ESTIMATE_WARNING
+    failed = []
+    with Halo(text="Querying", spinner="line", placement="right", color="white", stream=sys.stderr) as spinner:
+        if resource_type:
+            resource_types = list(resource_type)
+        else:
+            spinner.text = "Querying metadata"
+            metadata = make_request(f"{fhir_url}metadata", headers={"Accept": "application/fhir+json"}).json()
+            resource_types = [
+                _["type"] for _ in metadata["rest"][0]["resource"] if _["type"] not in ["DomainResource", "Resource"]
+            ]
+        for rt in resource_types:
+            try:
+                count, pages = count_by_pagination(fhir_url, rt, spinner=spinner)
+            except requests.exceptions.RequestException as e:
+                status = getattr(getattr(e, "response", None), "status_code", None)
+                failed.append({"resource_type": rt, "status": status, "error": str(e)[:300]})
+                continue
+            if count == 0:
+                continue
+            entry = {"count": count, "pages": pages}
+            if include_estimates:
+                entry["estimated_total"] = search_total_estimate(fhir_url, rt)
+            output["resources"][rt] = entry
+    output["finished_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+    output["total_resources"] = sum(v["count"] for v in output["resources"].values())
+    if failed:
+        output["failed"] = failed
+    print(yaml.dump(output, default_flow_style=False, sort_keys=False))
+    if failed:
+        click.echo(f"ERROR: {len(failed)} resource type(s) could not be counted; totals are incomplete.", file=sys.stderr)
+        sys.exit(1)
+
+
+@cli.command(name="count-resources-estimated")
+@click.option(
+    "--fhir-url",
+    "-u",
+    default=FHIR_BASE,
+    help="Base URL of the FHIR service (e.g., 'https://fhir.example.com').",
+)
+def count_resources_estimated(fhir_url):
+    """
+    ORIGINAL implementation (Jan-Feb 2025), kept for provenance.
+
+    Reports Bundle.total from `?_count=0&_total=accurate`. On the Google Cloud
+    Healthcare API this is an ESTIMATE, not a count. Do not report these numbers.
+    """
+    click.echo(ESTIMATE_WARNING, file=sys.stderr)
     try:
         # Validate the FHIR base URL
         if not fhir_url.endswith("/"):
