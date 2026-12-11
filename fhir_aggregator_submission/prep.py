@@ -408,6 +408,7 @@ def create_assays(fhir_version, input_path) -> Generator[dict, None, None]:
     assays = []
 
     # process groups only if they exist
+    had_groups = bool(groups)
     if groups:
         groups_with_specimen = set()
         for group in groups:
@@ -452,15 +453,6 @@ def create_assays(fhir_version, input_path) -> Generator[dict, None, None]:
 
         groups = [group for group in groups if group["id"] not in groups_with_specimen]
 
-        docs_with_non_patient_subject = [
-            (doc["id"], doc["subject"]["reference"])
-            for doc in document_references
-            if not doc["subject"]["reference"].startswith("Patient/")
-        ]
-        assert len(docs_with_non_patient_subject) == len(
-            groups
-        ), f"Documents have groups with non-patient subject: {docs_with_non_patient_subject}"
-
     for doc in document_references:
         resource = doc
         research_study_id = extract_researchstudy_id(resource)
@@ -492,6 +484,16 @@ def create_assays(fhir_version, input_path) -> Generator[dict, None, None]:
             ), f"Document subject is not a patient: {doc['subject']['reference']}"
             assays.append(assay_dict)
 
+    if had_groups:
+        docs_with_non_patient_subject = [
+            (doc["id"], doc["subject"]["reference"])
+            for doc in document_references
+            if not doc["subject"]["reference"].startswith("Patient/")
+        ]
+        assert len(docs_with_non_patient_subject) == len(
+            groups
+        ), f"Documents have groups with non-patient subject: {docs_with_non_patient_subject}"
+
     for resource in assays:
         yield resource
 
@@ -519,6 +521,22 @@ def update_mime_type(doc: dict) -> dict:
     assert "vcard" not in mimetype, f"Invalid mime type for {file_name}"
 
     attachment["contentType"] = mimetype
+    return doc
+
+
+DRS_IDENTIFIER_SYSTEM = "https://dataguids.org"
+
+
+def keep_drs_identifier(doc: dict) -> dict:
+    """Copy DRS URIs from content.profile (R5 only) to identifier."""
+    identifiers = doc.get("identifier", [])
+    for content in doc.get("content", []):
+        for profile in content.get("profile", []):
+            uri = profile.get("valueUri")
+            if uri and not any(i.get("value") == uri for i in identifiers):
+                identifiers.append({"system": DRS_IDENTIFIER_SYSTEM, "value": uri})
+    if identifiers:
+        doc["identifier"] = identifiers
     return doc
 
 
@@ -627,6 +645,7 @@ def create_assay_refactor_docs(
             if "version" in doc.keys():
                 del doc["version"]
             if "profile" in doc["content"][0].keys():
+                keep_drs_identifier(doc)
                 del doc["content"][0]["profile"]
 
             # set reference to Assay in context.related
